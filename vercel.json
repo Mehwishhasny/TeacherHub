@@ -2,10 +2,8 @@
   "framework": null,
   "buildCommand": "npx expo export --platform web",
   "outputDirectory": "dist",
-  "rewrites": [
-    {
-      "source": "/:path*",
-      "destination": "/"
-    }
+  "routes": [
+    { "handle": "filesystem" },
+    { "src": "/(?!api(?:/|$)).*", "dest": "/index.html" }
   ]
 }
