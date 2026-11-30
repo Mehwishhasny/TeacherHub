@@ -64,10 +64,11 @@ async function createTeacher(db, auth, token, body, FieldValue){
   const initial=await staffQuery.get();
   check(initial.docs.filter(d=>d.data().role==='teacher').length<MAX_TEACHERS,'Teacher limit reached.',409);
   check(!initial.docs.some(d=>String(d.data().employeeId||'').toUpperCase()===id),'This teacher ID already exists.',409);
-  const password='Th!'+randomBytes(18).toString('base64url')+'9a';
+  const password=body.password===undefined?'Th!'+randomBytes(18).toString('base64url')+'9a':body.password;
+  check(typeof password==='string' && password.length>=12 && password.length<=128 && password.trim().length>0,'Choose a password of 12–128 characters.');
   let teacher;
   try { teacher=await auth.createUser({email:address,password,displayName:name,emailVerified:false}); }
-  catch(e){if(e.code==='auth/email-already-exists')throw new ApiError(409,'This email already has an account. Use a different email or contact support.');if(e.code==='auth/invalid-email')throw new ApiError(400,'Enter a valid teacher email.');throw e;}
+  catch(e){if(e.code==='auth/email-already-exists')throw new ApiError(409,'This email already has an account. Use a different email or contact support.');if(e.code==='auth/invalid-email')throw new ApiError(400,'Enter a valid teacher email.');if(e.code==='auth/invalid-password'||e.code==='auth/weak-password'||e.code==='auth/password-does-not-meet-requirements')throw new ApiError(400,'Choose a stronger initial password.');throw e;}
   const teacherRef=db.collection('profiles').doc(teacher.uid);
   try {
     await db.runTransaction(async tx=>{
