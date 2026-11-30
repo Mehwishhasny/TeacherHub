@@ -1,19 +1,21 @@
 import { useState } from 'react';
-import { Alert, Pressable, Text, View } from 'react-native';
+import { Pressable, Text, View } from 'react-native';
 import { useSession } from '../lib/session';
 import { C } from './hub-ui';
 
 export default function LogoutButton() {
   const { logout } = useSession();
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
 
   async function signOut() {
     if (busy) return;
     setBusy(true);
+    setError('');
     try {
       await logout();
     } catch {
-      Alert.alert('Unable to log out', 'Please try again.');
+      setError('Unable to log out. Please try again.');
     } finally {
       setBusy(false);
     }
@@ -25,10 +27,7 @@ export default function LogoutButton() {
         accessibilityRole="button"
         accessibilityLabel="Log out of TeacherHub"
         disabled={busy}
-        onPress={() => Alert.alert('Log out?', 'Return to the TeacherHub login screen?', [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Log out', style: 'destructive', onPress: () => { void signOut(); } },
-        ])}
+        onPress={() => { void signOut(); }}
         style={({ pressed }) => ({
           borderWidth: 1,
           borderColor: C.line,
@@ -44,6 +43,7 @@ export default function LogoutButton() {
           {busy ? 'Logging out…' : '↪  Log out'}
         </Text>
       </Pressable>
+      {!!error && <Text accessibilityRole="alert" style={{color:C.danger,fontSize:12,maxWidth:160}}>{error}</Text>}
     </View>
   );
 }
