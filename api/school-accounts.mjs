@@ -1,6 +1,3 @@
-import { getApps, initializeApp, cert } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
-import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import { randomBytes } from 'node:crypto';
 
 const SUBJECTS = ['English','Mathematics','Science','General Knowledge','Islamic Studies','Art & Crafts','Entertainment','All Subjects'];
@@ -11,18 +8,33 @@ function text(value, label, max=100){check(typeof value==='string', `${label} is
 function email(value){const v=text(value,'Email',254).toLowerCase();check(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v),'Enter a valid email.');return v;}
 function classId(value){const v=text(value,'Class',40);check(/^[A-Za-z0-9][A-Za-z0-9 _-]{0,39}$/.test(v)&&!Object.prototype.hasOwnProperty.call(Object.prototype,v),'Invalid class ID.');return v;}
 function employeeId(value){const v=text(value,'Teacher ID',40).toUpperCase();check(/^[A-Z0-9][A-Z0-9_-]{0,39}$/.test(v),'Teacher ID must use letters, numbers, hyphens or underscores.');return v;}
-function firebase(){
+async function firebase(){
+  const raw=process.env.FIREBASE_ADMIN_SERVICE_ACCOUNT;
+  if(!raw)throw new ApiError(503,'School account service is not configured. Contact TeacherHub support.');
+  let service;
+  try { service=JSON.parse(raw); } catch { console.error('TeacherHub configuration: invalid service account JSON'); throw new ApiError(503,'School account service configuration is invalid.'); }
+  check(service && typeof service.project_id==='string' && typeof service.client_email==='string' && typeof service.private_key==='string','School account service configuration is invalid.',503);
+  let appSdk, authSdk, storeSdk;
+  try {
+    [appSdk,authSdk,storeSdk]=await Promise.all([import('firebase-admin/app'),import('firebase-admin/auth'),import('firebase-admin/firestore')]);
+  } catch(e) { console.error('TeacherHub SDK loading failed',e?.code||e?.name||'unknown'); throw new ApiError(503,'School account server dependency failed to load. Contact TeacherHub support.'); }
   const name='teacherhub-server';
-  let app=getApps().find(a=>a.name===name);
-  if(!app){const raw=process.env.FIREBASE_ADMIN_SERVICE_ACCOUNT; if(!raw)throw new ApiError(503,'School account service is not configured. Contact TeacherHub support.'); const service=JSON.parse(raw); app=initializeApp({credential:cert(service),projectId:service.project_id},name);}
-  return {auth:getAuth(app),db:getFirestore(app)};
+  let app=appSdk.getApps().find(a=>a.name===name);
+  try { if(!app) app=appSdk.initializeApp({credential:appSdk.cert(service),projectId:service.project_id},name); }
+  catch(e){console.error('TeacherHub Firebase initialization failed',e?.code||e?.name||'unknown');throw new ApiError(503,'School account service configuration is invalid.');}
+  return {auth:authSdk.getAuth(app),db:storeSdk.getFirestore(app),FieldValue:storeSdk.FieldValue};
 }
-async function registerSchool(db, auth, token, body){
+async function registerSchool(db, auth, token, body, FieldValue){
   // Trust verified Firebase identity, not the email supplied by the client.
   const user=await auth.getUser(token.uid);
   check(token.email_verified===true && user.emailVerified && !user.disabled && user.email,'Verify your email first.',403);
-  const name=text(body.schoolName,'School name',120), fullName=text(body.fullName,'Administrator name');
-  const country=text(body.country,'Country',80), city=text(body.city,'City',80), curriculum=text(body.curriculum,'Curriculum',100), academicYear=text(body.academicYear,'Academic year',9);
+  // School name is required. Other school details are optional.
+  const optional=(v,label,max,fallback)=>v===undefined||v===''?fallback:text(v,label,max);
+  const name=text(body.schoolName,'School name',120);
+  const fullName=optional(body.fullName,'Administrator name',100,'School Administrator');
+  const country=optional(body.country,'Country',80,''), city=optional(body.city,'City',80,''), curriculum=optional(body.curriculum,'Curriculum',100,'');
+  const now=new Date(); const year=now.getUTCFullYear()-(now.getUTCMonth()<7?1:0);
+  const academicYear=optional(body.academicYear,'Academic year',9,`${year}-${year+1}`);
   check(/^\d{4}-\d{4}$/.test(academicYear)&&Number(academicYear.slice(5))===Number(academicYear.slice(0,4))+1,'Use an academic year such as 2026-2027.');
   const profileRef=db.collection('profiles').doc(token.uid);
   // Random school ID avoids a shared counter and collisions with existing school IDs.
@@ -31,12 +43,12 @@ async function registerSchool(db, auth, token, body){
     const existing=await tx.get(profileRef);
     if(existing.exists){const p=existing.data();check(p.role==='admin' && p.schoolId && p.active===true,'This account already belongs to a school. Sign in normally.',409);const old=await tx.get(db.collection('schools').doc(p.schoolId));check(old.exists,'Existing school record needs support.',409);return {schoolId:p.schoolId,active:old.data().active===true};}
     const schoolRef=db.collection('schools').doc(schoolId);
-    tx.create(schoolRef,{name,code:schoolId,country,city,curriculum,academicYear,active:false,registrationStatus:'pending',registeredBy:token.uid,contactEmail:user.email,createdAt:FieldValue.serverTimestamp()});
+    tx.create(schoolRef,{name,code:schoolId,country,city,curriculum,academicYear,active:true,registrationStatus:'approved',registeredBy:token.uid,contactEmail:user.email,createdAt:FieldValue.serverTimestamp()});
     tx.create(profileRef,{fullName,email:user.email,schoolId,employeeId:'ADM001',role:'admin',position:'School Administrator',active:true,assignedClass:'',subject:'All Subjects'});
-    return {schoolId,active:false};
+    return {schoolId,active:true};
   });
 }
-async function createTeacher(db, auth, token, body){
+async function createTeacher(db, auth, token, body, FieldValue){
   const name=text(body.fullName,'Teacher name'), address=email(body.email), id=employeeId(body.employeeId), assignedClass=classId(body.assignedClass), subject=text(body.subject,'Subject',40);
   check(SUBJECTS.includes(subject),'Choose a supported subject.');
   const adminRef=db.collection('profiles').doc(token.uid);
@@ -77,28 +89,30 @@ async function createTeacher(db, auth, token, body){
   }
   return {email:address,employeeId:id,password};
 }
-export default async function handler(req,res){
-  res.setHeader('Cache-Control','no-store');
-  res.setHeader('Content-Type','application/json');
-  res.setHeader('X-Content-Type-Options','nosniff');
-  // Same-origin web requests and native clients only. No wildcard CORS.
-  if(req.method!=='POST'){res.setHeader('Allow','POST');return res.status(405).json({error:'POST required.'});}
-  try {
-    const header=req.headers.authorization||'';
-    check(typeof header==='string'&&header.startsWith('Bearer ')&&header.length<10000,'Sign in first.',401);
-    let body=req.body;if(typeof body==='string'){check(body.length<=8192,'Request too large.',413);try{body=JSON.parse(body);}catch{throw new ApiError(400,'Invalid request.');}}
-    check(body&&typeof body==='object'&&!Array.isArray(body)&&JSON.stringify(body).length<=8192,'Invalid request.');
-    const {auth,db}=firebase();
-    let token;try{token=await auth.verifyIdToken(header.slice(7),true);}catch{throw new ApiError(401,'Your session has expired. Sign in again.');}
-    let result;
-    if(body.action==='registerSchool') result=await registerSchool(db,auth,token,body);
-    else if(body.action==='createTeacher') result=await createTeacher(db,auth,token,body);
-    else throw new ApiError(400,'Unsupported action.');
-    return res.status(200).json(result);
-  }catch(e){
-    // Never log request bodies, tokens, service credentials or passwords.
-    if(e instanceof ApiError)return res.status(e.status).json({error:e.message});
-    console.error('TeacherHub account operation failed',typeof e?.code==='string'?e.code:'internal');
-    return res.status(500).json({error:'Account operation could not be completed. Check the staff directory or contact support before retrying.'});
-  }
+function reply(status, data, extra={}) {
+  return Response.json(data,{status,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...extra}});
 }
+export default {
+  async fetch(req) {
+    if(req.method!=='POST')return reply(405,{error:'POST required.'},{Allow:'POST'});
+    try {
+      const header=req.headers.get('authorization')||'';
+      check(header.startsWith('Bearer ')&&header.length>7&&header.length<10000,'Sign in first.',401);
+      const reader=req.body?.getReader();
+      check(reader,'Invalid request.');
+      const chunks=[]; let size=0;
+      while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>8192){await reader.cancel().catch(()=>{});throw new ApiError(413,'Request too large.');}chunks.push(Buffer.from(value));}
+      let body;try{body=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw new ApiError(400,'Invalid request.');}
+      check(body&&typeof body==='object'&&!Array.isArray(body),'Invalid request.');
+      check(['registerSchool','createTeacher'].includes(body.action),'Unsupported action.');
+      const {auth,db,FieldValue}=await firebase();
+      let token;try{token=await auth.verifyIdToken(header.slice(7),true);}catch{throw new ApiError(401,'Your session has expired. Sign in again.');}
+      const result=body.action==='registerSchool'?await registerSchool(db,auth,token,body,FieldValue):await createTeacher(db,auth,token,body,FieldValue);
+      return reply(200,result);
+    }catch(e){
+      if(e instanceof ApiError)return reply(e.status,{error:e.message});
+      console.error('TeacherHub account operation failed',typeof e?.code==='string'?e.code:'internal');
+      return reply(500,{error:'Account operation could not be completed. Check the staff directory or contact support before retrying.'});
+    }
+  }
+};
