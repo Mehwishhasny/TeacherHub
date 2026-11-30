@@ -42,7 +42,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     try { await signInWithEmailAndPassword(auth, email.trim(), password); }
     catch { setError('Unable to sign in. Check your email, password and internet connection.'); }
   }
-  async function logout() { setError(''); await signOut(auth); }
+  async function logout() {
+    setError('');
+    await signOut(auth);
+    // Invalidate any pending membership read and discard the account scope.
+    // The protected navigator then redirects to sign-in, including on web.
+    if (!auth.currentUser) {
+      ++revision.current;
+      setVerifiedUid(null);
+      setMember(null);
+      setLoading(false);
+    }
+  }
   return <Context.Provider value={{ member, loading, error, login, logout }}>{children}</Context.Provider>;
 }
 export function useSession() { const value = useContext(Context); if (!value) throw new Error('SessionProvider missing'); return value; }
